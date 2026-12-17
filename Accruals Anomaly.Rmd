@@ -1,0 +1,465 @@
+---
+title: "Accruals Anomaly"
+author: "Lam Ching Tin"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(lmtest)
+library(stargazer)
+library(broom)
+library(lubridate)
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+library(kableExtra)
+library(zoo)
+library(float)
+```
+
+# Accruals Anomaly
+## 1. Make connection with WRDS. 
+```{r, eval=FALSE}
+wrds <-
+  dbConnect(
+    Postgres(),
+    host = 'wrds-pgdata.wharton.upenn.edu',
+    port = 9737,
+    sslmode = 'require',
+    dbname = 'wrds', 
+    user = '',
+    password =''
+    )
+```
+
+## 2. We will study the accruals anomaly for fiscal years 1990 to 2005. Download Compustat annual fundamental data covering the years you need for this analysis. Think carefully about the variables in Questions 6 and 7: which years of data are required to compute accruals for fiscal year 1990? Save the data to your hard drive in .rds format and change the chunk setting to eval=FALSE.
+```{r, eval=FALSE}
+comp <-
+  wrds %>%
+  tbl(in_schema('comp','funda')) %>%
+  filter(
+    fyear >= 1990,
+    fyear <= 2005,
+    indfmt== 'INDL',
+    datafmt== 'STD',
+    consol== 'C',
+    popsrc== 'D'
+    ) %>%
+  select(
+    gvkey, iid, tic, datadate, fyear, cusip, indfmt, consol, 
+    popsrc, curcd, datafmt, curncd, currtr, fyr, at, act, ch,
+    lct, dlc, txp, dp, sich, che, oiadp, pddur, exchg
+    ) %>%
+  collect
+
+comp %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/comp.rds")
+```
+
+## 3. Download the CRSP monthly stock data from the msf and msi databases. It would be better if you filter the data by date before you download because you don’t want to download a massive file with unnecessary information. Save the data to your hard drive in a .rds format. Change the chunk setting to eval=FALSE.
+```{r, eval=FALSE}
+msf <-
+  wrds %>%
+  tbl(in_schema('crsp','msf')) %>%
+  filter(
+    date >= as.Date('1990-01-01'),
+    date <= as.Date('2005-12-31')
+    ) %>%
+  collect
+
+msi <- wrds %>%
+  tbl(in_schema('crsp','msi')) %>%
+  filter(
+    date >= as.Date('1990-01-01'),
+    date <= as.Date('2005-12-31')
+    ) %>%
+  collect
+
+msf %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/msf.rds")
+
+msi %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/msi.rds")
+
+```
+
+## 4. Do the same for the following. You will need this to link the Compustat (gvkey) and CRSP (permno) data.
+```{r, eval=FALSE}
+link.table <-
+  wrds %>%
+  tbl(in_schema('crsp','ccmxpf_lnkhist')) %>%
+  filter(
+    linktype %in% c('LC','LU','LS'),
+    linkprim %in% c('C','P')
+  ) %>%
+  mutate(
+    linkenddt =
+      ifelse(
+        is.na(linkenddt), max(linkenddt, na.rm = TRUE), linkenddt
+      )
+    ) %>%
+  rename(
+    permno = lpermno
+    ) %>%
+  select(
+    gvkey, permno, linkdt, linkenddt
+    ) %>%
+  collect
+
+link.table %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/link.table.rds")
+```
+
+## 5. Upload the data you downloaded from your hard drive.
+```{r}
+comp <- readRDS("/Users/lctb_4.1/Downloads/comp.rds")
+msf <- readRDS("/Users/lctb_4.1/Downloads/msf.rds")
+msi <- readRDS("/Users/lctb_4.1/Downloads/msi.rds")
+link.table <- readRDS("/Users/lctb_4.1/Downloads/link.table.rds")
+```
+
+## 6. Calculating accruals for every firm for every year.
+```{r}
+accruals <-
+  comp %>%
+  arrange(gvkey,datadate) %>%
+  group_by(gvkey) %>%
+  mutate(
+    d_CA = act - lag(act),
+    d_Cash = ch - lag(ch),
+    d_CL = lct - lag(lct),
+    d_STD = dlc - lag(dlc),
+    d_TP = txp - lag(txp),
+    Dep = dp
+  ) %>%
+  ungroup() %>%
+  mutate(
+    accruals = (d_CA - d_Cash) - (d_CL - d_STD - d_TP) - Dep
+    ) 
+```
+Accruals are earnings that has not been received. The formula is trying to add the increase in current assets net the change in cash, which represents an increase in accruals, and deduct that by the increase in current liabilities net the change in debt in CL and income taxes payable, which represents a decrease in accruals. Finally, depreciation and amortization is a non-cash expense, therefore it has to be deducted.
+
+The formula does make sense to me since it accurately represents the necessary calculation for accruals.
+
+## 7. Calculation of accrual component, earnings, and cash flow component
+```{r}
+accruals <-
+  accruals %>%
+  mutate(
+    avg_at = (at+lag(at))/2,
+    accruals_component = accruals/avg_at,
+    earnings = oiadp/avg_at,
+    cash_flow_component = (oiadp - accruals)/avg_at
+  )
+```
+
+## 8. Divide the accruals and cash flow components each into deciles and report the average value per decile.
+```{r}
+deciles <-
+  accruals %>%
+  filter(
+    is.finite(accruals_component),
+    is.finite(cash_flow_component)
+  ) %>%
+  mutate(
+    accruals_component_deciles = ntile(accruals_component, 10),
+    cash_flow_component_deciles = ntile(cash_flow_component, 10)
+  )
+
+avg_accruals_component <-
+  deciles %>%
+  summarise(
+    avg_accruals_component = mean(accruals_component),
+    .by = accruals_component_deciles
+  )
+
+avg_cash_flow_component <-
+  deciles %>%
+  summarise(
+    avg_cash_flow_component = mean(cash_flow_component),
+    .by = cash_flow_component_deciles
+  )
+
+avg_accruals_component %>%
+  left_join(
+    avg_cash_flow_component,
+    by = c('accruals_component_deciles' = 'cash_flow_component_deciles')
+  ) %>%
+  rename(
+    decile = accruals_component_deciles
+  ) %>%
+  arrange(decile) %>%
+  kable(
+    caption = 'Average value per decile',
+    digit = 3
+  )
+```
+
+## 9. Calculation of the cumulative abnormal returns for the twelve-month period that begins four months after the end of the fiscal period
+```{r, warning=FALSE}
+abn_ret <-
+  msf %>%
+  left_join(
+    msi,
+    by = 'date'
+  ) %>%
+  select(date, permno, ret, vwretd) %>%
+  mutate(
+    abn_ret = ret - vwretd,
+    month = month(date),
+    year = year(date)
+  ) %>%
+  arrange(permno, date) %>%
+  group_by(permno) %>%
+  mutate(
+    cum_abn_ret = rollapply(abn_ret, 12, sum, align = "left", fill = NA)
+  ) %>%
+  ungroup()
+
+merged <-
+  deciles %>%
+  left_join(
+    link.table,
+    by = c("gvkey")
+  ) %>%
+  filter(
+    datadate >= linkdt,
+    datadate <= linkenddt
+  ) %>%
+  mutate(
+    date = datadate %m+% months(4),
+    year = year(date),
+    month = month(date)
+  ) %>%
+  left_join(
+    abn_ret,
+    by = c("permno","year","month")
+  )
+```
+
+## 10. Running the regression 
+```{r, results='asis'}
+reg <-
+  merged %>%
+  mutate(
+    accruals_component_deciles = factor(accruals_component_deciles)
+  ) %>%
+  lm(cum_abn_ret ~ accruals_component_deciles -1, data = .)
+
+stargazer(
+  reg, 
+  header = FALSE, 
+  type = "html",
+  table.placement = "H",
+  title = 'Regressing cumulative abnoral returns on accrual deciles (1990-2005)'
+)
+```
+
+## 11. What is your interpretation of the regression result? Would you be able to come up with a trading strategy based on your regression?
+From the regression result, we can see that firms with low accruals (e.g. those in decile 1) will have a much higher cumulative abnormal return than those with high accruals (e.g. those in decile 10). While cumulative abnormal return measures the actual return of a firm over the expectation, it suggests that in trading, we should buy those with low accruals instead of those with high accruals.
+
+## 12.Repeat the process for more recent years. Has the accruals anomaly been “traded away” or does it still exist?
+
+I have chosen to repeat the process for the period between 2011 and 2020.
+
+```{r, eval=FALSE}
+comp_1 <-
+  wrds %>%
+  tbl(in_schema('comp','funda')) %>%
+  filter(
+    fyear >= 2011,
+    fyear <= 2020,
+    indfmt== 'INDL',
+    datafmt== 'STD',
+    consol== 'C',
+    popsrc== 'D'
+    ) %>%
+  select(
+    gvkey, iid, tic, datadate, fyear, cusip, indfmt, consol, 
+    popsrc, curcd, datafmt, curncd, currtr, fyr, at, act, ch,
+    lct, dlc, txp, dp, sich, che, oiadp, pddur, exchg
+    ) %>%
+  collect
+
+msf_1 <-
+  wrds %>%
+  tbl(in_schema('crsp','msf')) %>%
+  filter(
+    date >= as.Date('2011-01-01'),
+    date <= as.Date('2020-12-31')
+    ) %>%
+  collect
+
+msi_1 <- wrds %>%
+  tbl(in_schema('crsp','msi')) %>%
+  filter(
+    date >= as.Date('2011-01-01'),
+    date <= as.Date('2020-12-31')
+    ) %>%
+  collect
+
+link.table_1 <-
+  wrds %>%
+  tbl(in_schema('crsp','ccmxpf_lnkhist')) %>%
+  filter(
+    linktype %in% c('LC','LU','LS'),
+    linkprim %in% c('C','P')
+  ) %>%
+  mutate(
+    linkenddt =
+      ifelse(
+        is.na(linkenddt), max(linkenddt, na.rm = TRUE), linkenddt
+      )
+    ) %>%
+  rename(
+    permno = lpermno
+    ) %>%
+  select(
+    gvkey, permno, linkdt, linkenddt
+    ) %>%
+  collect
+
+comp_1 %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/comp_1.rds")
+
+msf_1 %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/msf_1.rds")
+
+msi_1 %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/msi_1.rds")
+
+link.table_1 %>%
+  saveRDS(file = "/Users/lctb_4.1/Downloads/link.table_1.rds")
+```
+
+```{r, results='asis', warning=FALSE}
+comp_1 <- readRDS("/Users/lctb_4.1/Downloads/comp_1.rds")
+msf_1 <- readRDS("/Users/lctb_4.1/Downloads/msf_1.rds")
+msi_1 <- readRDS("/Users/lctb_4.1/Downloads/msi_1.rds")
+link.table_1 <- readRDS("/Users/lctb_4.1/Downloads/link.table_1.rds")
+
+accruals_1 <-
+  comp_1 %>%
+  arrange(gvkey,datadate) %>%
+  group_by(gvkey) %>%
+  mutate(
+    d_CA = act - lag(act),
+    d_Cash = ch - lag(ch),
+    d_CL = lct - lag(lct),
+    d_STD = dlc - lag(dlc),
+    d_TP = txp - lag(txp),
+    Dep = dp
+  ) %>%
+  ungroup() %>%
+  mutate(
+    accruals = (d_CA - d_Cash) - (d_CL - d_STD - d_TP) - Dep
+    )
+
+accruals_1 <-
+  accruals_1 %>%
+  mutate(
+    avg_at = (at+lag(at))/2,
+    accruals_component = accruals/avg_at,
+    earnings = oiadp/avg_at,
+    cash_flow_component = (oiadp - accruals)/avg_at
+  )
+
+deciles_1 <-
+  accruals_1 %>%
+  filter(
+    is.finite(accruals_component),
+    is.finite(cash_flow_component)
+  ) %>%
+  mutate(
+    accruals_component_deciles = ntile(accruals_component, 10),
+    cash_flow_component_deciles = ntile(cash_flow_component, 10)
+  )
+
+avg_accruals_component_1 <-
+  deciles_1 %>%
+  summarise(
+    avg_accruals_component = mean(accruals_component),
+    .by = accruals_component_deciles
+  )
+
+avg_cash_flow_component_1 <-
+  deciles_1 %>%
+  summarise(
+    avg_cash_flow_component = mean(cash_flow_component),
+    .by = cash_flow_component_deciles
+  )
+
+avg_accruals_component_1 %>%
+  left_join(
+    avg_cash_flow_component_1,
+    by = c('accruals_component_deciles' = 'cash_flow_component_deciles')
+  ) %>%
+  rename(
+    decile = accruals_component_deciles
+  ) %>%
+  arrange(decile) %>%
+  kable(
+    caption = 'Average value per decile',
+    digit = 3
+  )
+
+abn_ret_1 <-
+  msf_1 %>%
+  left_join(
+    msi_1,
+    by = 'date'
+  ) %>%
+  select(date, permno, ret, vwretd) %>%
+  mutate(
+    abn_ret = ret - vwretd,
+    month = month(date),
+    year = year(date)
+  ) %>%
+  arrange(permno, date) %>%
+  group_by(permno) %>%
+  mutate(
+    cum_abn_ret = rollapply(abn_ret, 12, sum, align = "left", fill = NA)
+  ) %>%
+  ungroup()
+
+merged_1 <-
+  deciles_1 %>%
+  left_join(
+    link.table_1,
+    by = c("gvkey")
+  ) %>%
+  filter(
+    datadate >= linkdt,
+    datadate <= linkenddt
+  ) %>%
+  mutate(
+    date = datadate %m+% months(4),
+    year = year(date),
+    month = month(date)
+  ) %>%
+  left_join(
+    abn_ret_1,
+    by = c("permno","year","month")
+  )
+
+reg_1 <-
+  merged_1 %>%
+  mutate(
+    accruals_component_deciles = factor(accruals_component_deciles)
+  ) %>%
+  lm(cum_abn_ret ~ accruals_component_deciles -1, data = .)
+
+stargazer(
+  reg_1, 
+  header = FALSE, 
+  type = "html",
+  table.placement = "H",
+  title = 'Regressing cumulative abnoral returns on accrual deciles (2011-2020)'
+)
+```
+
+As we can see from the regression result, the accruals anomaly has been traded away. It can be seen that the cumulative abnormal returns are all negative, and with fluctuation from decile 1 to decile 10. There are no particular patterns that we can observe from the cumulative abnormal returns. Firms with low accruals (e.g. firms in decile 1) might not necessarily have a higher cumulative abnormal returns.
